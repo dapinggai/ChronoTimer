@@ -1,4 +1,4 @@
-ChronoTimer 光环计时  v1.6.27
+ChronoTimer 光环计时  v1.6.28
 作者：灵灵漆
 仓库：https://github.com/dapinggai/ChronoTimer
 原作：Chronometer（原作者 Bhattu，后续修复 laytya、dein0s、武藤纯子酱、Sunelegy）

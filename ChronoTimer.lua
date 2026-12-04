@@ -1388,6 +1388,30 @@ local function OnEnslaveCast(spellId)
     if bar then bar.isEnslave = true end
 end
 
+-- ---------------- 猎人：陷阱（放下后未触发也要有计时） ----------------
+-- 陷阱放下后在地面存在 1 分钟。未触发时身上/目标身上都没有光环，
+-- 靠光环扫描永远扫不到，所以用 SPELL_GO_SELF 记下施法时刻补一条计时；
+-- 触发后的控制/DoT 时长仍由目标 Debuff 条按真实光环显示。
+CT.TRAP_DURATION = 60
+CT.TRAP_NAMES = {
+    ["冰冻陷阱"] = true, ["冰霜陷阱"] = true, ["爆炸陷阱"] = true, ["献祭陷阱"] = true,
+    ["freezing trap"] = true, ["frost trap"] = true, ["explosive trap"] = true, ["immolation trap"] = true,
+}
+
+function CT.OnTrapCast(spellId)
+    if not initialized or not db.enabled then return end
+    if UnitClassToken("player") ~= "HUNTER" then return end
+    local name = SpellName(spellId)
+    if not name then return end
+    -- 去掉「(等级 1)」之类的后缀再匹配
+    name = string.gsub(name, "%s*[%(%（].*[%)%）]$", "")
+    if not (CT.TRAP_NAMES[name] or CT.TRAP_NAMES[string.lower(name)]) then return end
+
+    CreateBar("trap", spellId, name .. "（未触发）", SpellIcon(spellId), CT.TRAP_DURATION, false)
+    local bar = active["trap"]
+    if bar then bar.isTrap = true end
+end
+
 -- 一键施放时 GetTotemInfo 可能还没刷新，按 SPELL_GO_SELF 记录补位
 local totemCasts = {}
 
@@ -1636,10 +1660,12 @@ ScanAuras = function(force)
         end
     end
 
-    -- 清理本帧没再出现的光环（目标 debuff / 图腾由各自逻辑维护）
+    -- 清理本帧没再出现的光环（目标 debuff / 图腾 / 陷阱由各自逻辑维护）
     local stale = {}
     for key, v in pairs(active) do
-        if not v.isTarget and not v.isTotem and not v.isEnslave and v.stamp ~= stamp then
+        if v.isTrap and v.endsAt and v.endsAt <= now then
+            stale[table.getn(stale) + 1] = key
+        elseif not v.isTarget and not v.isTotem and not v.isEnslave and not v.isTrap and v.stamp ~= stamp then
             stale[table.getn(stale) + 1] = key
         end
     end
@@ -1663,7 +1689,7 @@ ScanAuras = function(force)
                 if total > 0 then
                     local gone = {}
                     for key, v in pairs(active) do
-                        if not v.isTarget and not v.isTotem and not v.isEnslave and not v.isBladeFlurry and v.spellId and v.spellId > 0
+                        if not v.isTarget and not v.isTotem and not v.isEnslave and not v.isBladeFlurry and not v.isTrap and v.spellId and v.spellId > 0
                             and not present[v.spellId] then
                             gone[table.getn(gone) + 1] = key
                         end
@@ -1776,7 +1802,7 @@ local function ApplyWhitelistChange()
     BuildIgnoreList()
     local remove = {}
     for key, v in pairs(active) do
-        if not v.isTotem and not AuraAllowed(v.name, v.icon, v.isDebuff, v.spellId) then
+        if not v.isTotem and not v.isTrap and not AuraAllowed(v.name, v.icon, v.isDebuff, v.spellId) then
             remove[table.getn(remove) + 1] = key
         end
     end
@@ -2919,7 +2945,7 @@ local function SetupIntroText()
 
     local npLine = npOK and "|cff00ff00Nampower 已连接|r" or "|cffff0000未检测到 Nampower|r"
     fs:SetText(
-        "|cFF77BBFFChronoTimer 光环计时  v1.6.27|r\n" ..
+        "|cFF77BBFFChronoTimer 光环计时  v1.6.28|r\n" ..
         npLine .. "\n\n" ..
         "自身光环 / 图腾 / 多目标 HoT / DoT 计时\n" ..
         "HoT 左键补施 · 团队共享火焰易伤\n" ..
@@ -3002,7 +3028,7 @@ end
 
 local function PrintStatus()
     local lines = {}
-    lines[1] = "版本 1.6.27"
+    lines[1] = "版本 1.6.28"
     lines[2] = "Nampower：" .. (npOK and "已连接" or "未检测到")
     lines[3] = "依赖库：" ..
         "CandyBar=" .. (candy and "有" or "无") ..
@@ -3359,6 +3385,58 @@ local function IsKidneyShotSpell(spellId)
     return false
 end
 
+-- 撕扯（Rip）：真实时长随连击点增长（取自游戏内 tooltip）：
+--   1 星 10 秒、2 星 12 秒、3 星 14 秒、4 星 16 秒、5 星 18 秒（每星 +2 秒，封顶 18）。
+-- Nampower 对小德变形下的撕扯可能不触发 AURA_CAST_ON_OTHER，需 SPELL_GO_SELF 兜底建条。
+local RIP_IDS = { [1079] = true, [9492] = true, [9493] = true, [9752] = true, [9896] = true }
+local RIP_NAMES = {
+    ["撕扯"] = true,
+    ["撕裂"] = true,
+}
+local RIP_DURATION_BASE = 10   -- 1 星秒数
+local RIP_DURATION_CAP = 18    -- 5 星封顶
+
+local function IsRipSpell(spellId)
+    if spellId and RIP_IDS[spellId] then return true end
+    local name = SpellName(spellId)
+    if name then
+        name = string.gsub(name, "^%s*(.-)%s*$", "%1")
+        if RIP_NAMES[name] then return true end
+    end
+    return false
+end
+
+-- 撕扯按连击点推算秒数（cp 为消耗前的连击点，1~5）
+local function RipDurationForCP(cp)
+    local d = RIP_DURATION_BASE + CP_PER_POINT * ((cp or 1) - 1)
+    if d > RIP_DURATION_CAP then d = RIP_DURATION_CAP end
+    return d
+end
+
+-- 撕扯 SPELL_GO 兜底：Nampower 对小德变形下的撕扯可能不触发 AURA_CAST_ON_OTHER，
+-- 而 ScanAuras 不扫描目标、DEBUFF_ADDED_OTHER 只续条不建条，会导致撕扯完全不显示。
+-- 这里在成功施放（SPELL_GO_SELF）时，用消耗前的连击点推算时长，
+-- 调用 ApplyTargetDebuff：目标已有该条则原地刷新续满（解决重复施放不刷新），没有则新建。
+-- 若 AURA_CAST_ON_OTHER 随后也到达，ApplyTargetDebuff 检测到旧条会续条而非重复创建。
+function CT.OnRipCast(spellId)
+    if not initialized or not db.enabled then return end
+    if UnitClassToken("player") ~= "DRUID" then return end
+    if not db.trackTarget or not db.showDebuffs then return end
+    if not IsRipSpell(spellId) then return end
+    local targetGuid = GetUnitGUID and GetUnitGUID("target")
+    if not targetGuid then return end
+    local now = GetTime()
+    local duration
+    if cpHold and cpHold > 0 and cpHoldAt and (now - cpHoldAt) <= CP_SPEND_WINDOW
+        and (not cpHoldGuid or cpHoldGuid == targetGuid) then
+        duration = RipDurationForCP(cpHold)
+    else
+        local base = SpellBaseDurationMs(spellId)
+        duration = (base and base > 0) and (base / 1000) or RIP_DURATION_BASE
+    end
+    ApplyTargetDebuff(spellId, targetGuid, duration, nil, 3, "dot")
+end
+
 -- 肾击时长：事件缺时长或只给 1 秒基础值时，用连击点推算
 local function ComboPointStunDuration(spellId, targetGuid, effectAuraName, now)
     if effectAuraName and effectAuraName ~= 12 then return nil end
@@ -3385,6 +3463,12 @@ local function ComboPointDoTDuration(spellId, targetGuid, effectAuraName, durati
         local bonus = rank > 0 and TASTE_FOR_BLOOD_BONUS[rank]
         if bonus then duration = duration + bonus end
         return duration
+    end
+
+    -- 撕扯（Rip）单独处理：DBC 基础为真实时长（非占位值），不能走下面的"占位值"判断，
+    -- 按 10 + 2 秒 × (连击点 - 1) 推算，5 星封顶 18 秒（见 RipDurationForCP）。
+    if IsRipSpell(spellId) then
+        return RipDurationForCP(cpHold)
     end
 
     local baseMs = CP_BASE_OVERRIDE[spellId] or SpellBaseDurationMs(spellId) or durationMs
@@ -3551,6 +3635,8 @@ ev:SetScript("OnEvent", function()
         if initialized then
             OnTotemCast(arg2)
             OnEnslaveCast(arg2)
+            CT.OnTrapCast(arg2)
+            CT.OnRipCast(arg2)
             HandleFireVulnerabilitySpellGo(arg2, arg4, arg6, arg7)
         end
 
