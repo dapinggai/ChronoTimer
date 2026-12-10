@@ -626,8 +626,14 @@ local function RefreshAllBars()
     if not candy then return end
     for key, v in pairs(active) do
         ApplyBarSettings(v.id, v.isDebuff, v.spellId, v.name, v.id, v.classToken, not v.isTarget)
-        local barText = BuildText(v.name, v.stacks, v.targetName)
-        if v.permanent then barText = barText .. "（常驻）" end
+        local barText
+        if v.isTrap then
+            barText = BuildText(v.name .. (v.triggered and "（已触发）" or "（未触发）"),
+                v.stacks, v.targetName)
+        else
+            barText = BuildText(v.name, v.stacks, v.targetName)
+            if v.permanent then barText = barText .. "（常驻）" end
+        end
         candy:SetCandyBarText(v.id, barText)
         ApplyStacksText(v.id, v.stacks)
         ApplyBarClick(key)
@@ -1388,28 +1394,176 @@ local function OnEnslaveCast(spellId)
     if bar then bar.isEnslave = true end
 end
 
+-- ---------------- 术士：燃烧消耗献祭的持续时间 ----------------
+-- 燃烧（Conflagrate）命中后消耗目标身上献祭的 3 秒持续时间，但客户端不会更新
+-- 该 Debuff 的剩余时间，光环扫描读到的仍是原始值，计时条会偏长。
+-- 在燃烧施放成功时直接把目标身上的献祭计时条减去 3 秒；剩余不足 3 秒视为已消耗完。
+-- 标识符挂在 CT 上：主代码块的局部变量已接近 200 个上限
+CT.CONFLAGRATE_CONSUME = 3
+CT.CONFLAGRATE_IDS = { [17962] = true, [17963] = true, [17964] = true }
+
+function CT.IsConflagrateSpell(spellId)
+    if not spellId or spellId <= 0 then return false end
+    if CT.CONFLAGRATE_IDS[spellId] then return true end
+    local name = string.lower(SpellName(spellId) or "")
+    return name == "燃烧" or name == "conflagrate"
+end
+
+-- 献祭计时条：排除猎人「献祭陷阱」，兼容自定义 ID 时按图标兜底
+function CT.IsImmolateBar(v)
+    if not v or not v.isTarget or not v.isDebuff then return false end
+    local name = string.lower(v.name or "")
+    if string.find(name, "陷阱", 1, true) or string.find(name, "trap", 1, true) then return false end
+    if string.find(name, "献祭", 1, true) or string.find(name, "immolate", 1, true) then return true end
+    local icon = string.lower(v.icon or "")
+    return string.find(icon, "immolation", 1, true) ~= nil
+end
+
+function CT.OnConflagrateCast(spellId, targetGuid)
+    if not initialized or not db.enabled then return end
+    if UnitClassToken("player") ~= "WARLOCK" then return end
+    if not CT.IsConflagrateSpell(spellId) then return end
+    if not targetGuid and GetUnitGUID then targetGuid = GetUnitGUID("target") end
+
+    local now = GetTime()
+    local remove = {}
+    for key, v in pairs(active) do
+        if CT.IsImmolateBar(v) and (not targetGuid or v.targetGuid == targetGuid) then
+            local remain = (v.endsAt or (v.started and v.started + v.duration)) - now
+            if remain and remain > 0 then
+                local left = remain - CT.CONFLAGRATE_CONSUME
+                if left <= 0.1 then
+                    remove[table.getn(remove) + 1] = key
+                elseif candy and candy:IsCandyBarRegistered(v.id) then
+                    -- 与光环刷新一致：同步总时长与结束时间，再按新时长重启计时
+                    v.duration = left
+                    v.endsAt = now + left
+                    v.refreshedAt = now
+                    candy:SetCandyBarTime(v.id, left)
+                    candy:StartCandyBar(v.id, false)
+                end
+            end
+        end
+    end
+    for i = 1, table.getn(remove) do RemoveBar(remove[i]) end
+end
+
 -- ---------------- 猎人：陷阱（放下后未触发也要有计时） ----------------
 -- 陷阱放下后在地面存在 1 分钟。未触发时身上/目标身上都没有光环，
 -- 靠光环扫描永远扫不到，所以用 SPELL_GO_SELF 记下施法时刻补一条计时；
--- 触发后的控制/DoT 时长仍由目标 Debuff 条按真实光环显示。
+-- 触发信号由 Nampower 事件读取：伤害/未命中（爆炸、献祭）与目标光环（冰霜、冰冻），
+-- 捕获到后把计时条改为「已触发」并保留 3 秒。
 CT.TRAP_DURATION = 60
+CT.TRAP_TRIGGER_SHOW = 3
 CT.TRAP_NAMES = {
     ["冰冻陷阱"] = true, ["冰霜陷阱"] = true, ["爆炸陷阱"] = true, ["献祭陷阱"] = true,
     ["freezing trap"] = true, ["frost trap"] = true, ["explosive trap"] = true, ["immolation trap"] = true,
 }
+-- 触发光环 ID：只认「效果」法术。放置陷阱的法术名同样是「爆炸陷阱」等，
+-- 而且放置时 Nampower 也会上报一条没有敌对目标的光环事件，仅按名字会误判为已触发。
+CT.TRAP_TRIGGER_IDS = {
+    -- 爆炸陷阱效果
+    [13812] = true, [14314] = true, [14315] = true,
+    -- 献祭陷阱效果
+    [13797] = true, [14298] = true, [14299] = true, [14300] = true, [14301] = true,
+    -- 冰霜陷阱效果 / 冰冻陷阱
+    [13810] = true, [3355] = true, [14308] = true, [14309] = true,
+}
+CT.TRAP_TRIGGER_AURAS = {
+    ["冰霜陷阱"] = true, ["冰冻陷阱"] = true, ["冰冻"] = true, ["冻结"] = true,
+    ["frost trap"] = true, ["freezing trap"] = true, ["frozen"] = true,
+}
+
+-- 去掉「(等级 1)」之类的后缀（放在 CT 表上，避免主 chunk 局部变量超过 200 个）
+function CT.TrapBaseName(name)
+    if not name then return nil end
+    return string.gsub(name, "%s*[%(%（].*[%)%）]$", "")
+end
+
+-- 法术名含「陷阱」/trap 即视为陷阱系（伤害事件里常见「爆炸陷阱效果」等变体）
+function CT.IsTrapName(name)
+    if not name then return false end
+    local base = string.lower(CT.TrapBaseName(name))
+    if string.find(base, "陷阱", 1, true) then return true end
+    if string.find(base, "trap", 1, true) then return true end
+    return false
+end
 
 function CT.OnTrapCast(spellId)
     if not initialized or not db.enabled then return end
     if UnitClassToken("player") ~= "HUNTER" then return end
-    local name = SpellName(spellId)
+    local name = CT.TrapBaseName(SpellName(spellId))
     if not name then return end
-    -- 去掉「(等级 1)」之类的后缀再匹配
-    name = string.gsub(name, "%s*[%(%（].*[%)%）]$", "")
     if not (CT.TRAP_NAMES[name] or CT.TRAP_NAMES[string.lower(name)]) then return end
 
-    CreateBar("trap", spellId, name .. "（未触发）", SpellIcon(spellId), CT.TRAP_DURATION, false)
+    CreateBar("trap", spellId, name, SpellIcon(spellId), CT.TRAP_DURATION, false)
     local bar = active["trap"]
-    if bar then bar.isTrap = true end
+    if bar then
+        bar.isTrap = true
+        bar.triggered = false
+        candy:SetCandyBarText(bar.id, BuildText(name .. "（未触发）", bar.stacks, bar.targetName))
+    end
+end
+
+-- 读到触发信号：把「未触发」改为「已触发」，并缩短到 TRAP_TRIGGER_SHOW 秒
+function CT.MarkTrapTriggered()
+    local bar = active["trap"]
+    if not bar or not bar.isTrap or bar.triggered then return end
+    bar.triggered = true
+    local now = GetTime()
+    bar.endsAt = now + CT.TRAP_TRIGGER_SHOW
+    if candy and candy:IsCandyBarRegistered(bar.id) then
+        candy:SetCandyBarText(bar.id,
+            BuildText((bar.name or "陷阱") .. "（已触发）", bar.stacks, bar.targetName))
+        candy:SetCandyBarTime(bar.id, CT.TRAP_TRIGGER_SHOW)
+        candy:StartCandyBar(bar.id, false)
+    end
+end
+
+-- SPELL_DAMAGE_EVENT_SELF / SPELL_MISS_SELF：爆炸、献祭陷阱触发时上报伤害或未命中
+function CT.OnTrapDamage(spellId)
+    local bar = active["trap"]
+    if not bar or not bar.isTrap or bar.triggered then return end
+    if CT.IsTrapName(SpellName(spellId)) then CT.MarkTrapTriggered() end
+end
+
+-- 判断陷阱光环事件的目标是否可信：必须是真实存在的单位，且不是自己/宠物。
+-- 不依赖当前选中目标：优先用传进来的目标 GUID 做敌对判定（Nampower 支持 GUID 单位接口）；
+-- 接口不可用时退化为存在性判断，避免没选目标就识别不到触发。
+function CT.IsTrapTriggerTarget(guid)
+    if not guid or guid == "" or guid == "0x0000000000000000" then return false end
+    local myGuid = GetUnitGUID and GetUnitGUID("player")
+    local petGuid = GetUnitGUID and GetUnitGUID("pet")
+    if (myGuid and guid == myGuid) or (petGuid and guid == petGuid) then return false end
+    if UnitCanAttack then
+        local ok, hostile = pcall(UnitCanAttack, "player", guid)
+        if ok and hostile ~= nil then return hostile end
+    end
+    if UnitExists then
+        local ok, exists = pcall(UnitExists, guid)
+        if ok and exists then return true end
+    end
+    return false
+end
+
+-- AURA_CAST_ON_OTHER：冰霜、冰冻陷阱触发时在目标身上挂光环
+-- 必须校验「目标可信 + 施法者是本人/宠物/陷阱召唤物」：
+-- 放置陷阱本身也会上报一条目标为空/非敌对的光环事件，别人放的陷阱同样会触发本事件，
+-- 不校验就会出现「还没触发就显示已触发」。
+function CT.OnTrapAura(spellId, casterGuid, targetGuid, auraName)
+    local bar = active["trap"]
+    if not bar or not bar.isTrap or bar.triggered then return end
+    if not CT.IsTrapTriggerTarget(targetGuid) then return end
+    if not IsCasterSelf(casterGuid) then return end
+    if spellId and CT.TRAP_TRIGGER_IDS[spellId] then
+        CT.MarkTrapTriggered()
+        return
+    end
+    if CT.IsTrapName(auraName) or CT.IsTrapName(SpellName(spellId)) then
+        CT.MarkTrapTriggered()
+    elseif auraName and CT.TRAP_TRIGGER_AURAS[string.lower(CT.TrapBaseName(auraName))] then
+        CT.MarkTrapTriggered()
+    end
 end
 
 -- 一键施放时 GetTotemInfo 可能还没刷新，按 SPELL_GO_SELF 记录补位
@@ -2945,7 +3099,7 @@ local function SetupIntroText()
 
     local npLine = npOK and "|cff00ff00Nampower 已连接|r" or "|cffff0000未检测到 Nampower|r"
     fs:SetText(
-        "|cFF77BBFFChronoTimer 光环计时  v1.6.28|r\n" ..
+        "|cFF77BBFFChronoTimer 光环计时  v1.6.32|r\n" ..
         npLine .. "\n\n" ..
         "自身光环 / 图腾 / 多目标 HoT / DoT 计时\n" ..
         "HoT 左键补施 · 团队共享火焰易伤\n" ..
@@ -3028,7 +3182,7 @@ end
 
 local function PrintStatus()
     local lines = {}
-    lines[1] = "版本 1.6.28"
+    lines[1] = "版本 1.6.32"
     lines[2] = "Nampower：" .. (npOK and "已连接" or "未检测到")
     lines[3] = "依赖库：" ..
         "CandyBar=" .. (candy and "有" or "无") ..
@@ -3203,6 +3357,9 @@ RegSafe(ev, "CHARACTER_POINTS_CHANGED")
 if CT.npOK then
     pcall(function() SetCVar("NP_EnableSpellGoEvents", "1") end)
     RegSafe(ev, "SPELL_GO_SELF")
+    -- 陷阱触发：伤害/未命中事件（爆炸、献祭）
+    RegSafe(ev, "SPELL_DAMAGE_EVENT_SELF")
+    RegSafe(ev, "SPELL_MISS_SELF")
 end
 
 -- Nampower 光环事件：新增/移除时立即重扫
@@ -3637,8 +3794,13 @@ ev:SetScript("OnEvent", function()
             OnEnslaveCast(arg2)
             CT.OnTrapCast(arg2)
             CT.OnRipCast(arg2)
+            CT.OnConflagrateCast(arg2, arg4)
             HandleFireVulnerabilitySpellGo(arg2, arg4, arg6, arg7)
         end
+
+    elseif event == "SPELL_DAMAGE_EVENT_SELF" or event == "SPELL_MISS_SELF" then
+        -- 参数：arg3 = spellId（两个事件的 arg1/arg2 顺序不同，spellId 都在第 3 位）
+        if initialized then CT.OnTrapDamage(arg3) end
 
     elseif event == "AURA_CAST_ON_SELF" then
         -- 参数：spellId, casterGuid, ...；记录该 Buff 最近一次是否由自己/宠物施放
@@ -3655,6 +3817,7 @@ ev:SetScript("OnEvent", function()
         --       amplitude, miscValue, durationMs, auraCapStatus（Nampower 实际签名）
         if initialized then CT.DebugAuraCast(arg1, arg2, arg3, arg4, arg5, arg8, arg9) end
         HandleExternalCast(arg1, arg2, arg3, arg5, arg8)
+        if initialized then CT.OnTrapAura(arg1, arg2, arg3, arg5) end
 
     elseif event == "AUTO_ATTACK_SELF" or event == "AUTO_ATTACK_OTHER" then
         -- Turtle 机制：审判 Debuff 随圣骑士近战命中刷新，同步重置计时条

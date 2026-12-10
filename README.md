@@ -3,7 +3,7 @@
 **Turtle WoW (1.12) aura / totem / trap / HoT / DoT timer addon.**
 乌龟服光环计时插件，界面沿用 Chronometer，需 Nampower 支持（UI based on Chronometer, requires Nampower）。
 
-- 版本：1.6.28
+- 版本：1.6.32
 - 作者：灵灵漆
 - 语言：Lua（WoW 1.12 插件）
 - 仓库：https://github.com/dapinggai/ChronoTimer
@@ -14,7 +14,7 @@
 
 适用于《乌龟服》(Turtle WoW) 1.12 客户端。ChronoTimer 基于 Chronometer 重构，用来显示自身 Buff / Debuff、图腾、多目标 HoT / DoT 以及团队共享火焰易伤的剩余时间。
 
-- 版本：1.6.28
+- 版本：1.6.32
 - 作者：灵灵漆
 - 仓库：https://github.com/dapinggai/ChronoTimer
 - 原作：Chronometer（原作者 Bhattu，后续修复 laytya、dein0s、武藤纯子酱、Sunelegy）
